@@ -1,20 +1,26 @@
+import asyncio
 import base64
 import gc
 import io
 import logging
 import os
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
+import weakref
 import zipfile
+import zlib
 
 # Limit native BLAS/OpenMP CPU threads to prevent memory spikes on 512MB RAM
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 
-from fastapi import FastAPI, File, Form, UploadFile, HTTPException
+from fastapi import FastAPI, File, Form, Request, UploadFile, HTTPException
+from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, Response, JSONResponse
 from pydantic import BaseModel
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 
 import converters
@@ -22,8 +28,99 @@ import seo_catalog
 
 logger = logging.getLogger("velmo")
 
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB total per request for 512 MB RAM safety
+
 app = FastAPI(title="Velmo - 11-Format Universal Any-to-Any Converter", version="5.0.0")
 app.add_middleware(GZipMiddleware, minimum_size=1000)
+
+_HEAVY_SEMAPHORES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+
+
+def _get_heavy_semaphore() -> asyncio.Semaphore:
+    """Serializes heavy CPU/RAM conversion work per event loop to protect 512 MB RAM while keeping /health responsive."""
+    loop = asyncio.get_running_loop()
+    sem = _HEAVY_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(1)
+        _HEAVY_SEMAPHORES[loop] = sem
+    return sem
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    errs = exc.errors()
+    parts = []
+    for err in errs:
+        loc = ".".join(str(x) for x in err.get("loc", []) if x != "body")
+        msg = err.get("msg", "Invalid input")
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    detail_msg = "; ".join(parts) if parts else "Invalid request parameters."
+    logger.warning("Validation error on %s %s: %s", request.method, request.url.path, detail_msg)
+    return JSONResponse(status_code=422, content={"detail": detail_msg})
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException):
+    detail = exc.detail if exc.detail else f"HTTP error {exc.status_code}"
+    return JSONResponse(status_code=exc.status_code, content={"detail": detail})
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    logger.error(
+        "Unhandled server exception on %s %s: %s",
+        request.method,
+        request.url.path,
+        exc,
+        exc_info=True,
+    )
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error during processing. Please try again."},
+    )
+
+
+async def _read_upload_list(
+    files: List[UploadFile],
+    single_file: Optional[UploadFile],
+    empty_error_detail: str = "No files uploaded.",
+) -> List[Tuple[str, bytes]]:
+    """Reads uploaded files into memory with size bounding and guaranteed file handle closure."""
+    upload_list = [f for f in (files or []) if f is not None]
+    if single_file is not None and single_file.filename:
+        upload_list.append(single_file)
+    elif single_file is not None and not upload_list:
+        try:
+            await single_file.close()
+        except Exception:
+            pass
+
+    if not upload_list:
+        raise HTTPException(status_code=400, detail=empty_error_detail)
+
+    input_files: List[Tuple[str, bytes]] = []
+    total_bytes = 0
+    try:
+        for f in upload_list:
+            fname = f.filename or "document"
+            raw_bytes = await f.read()
+            if not raw_bytes:
+                raise HTTPException(status_code=400, detail=f"Uploaded file '{fname}' is empty.")
+            total_bytes += len(raw_bytes)
+            if total_bytes > MAX_UPLOAD_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail="Total upload size exceeds the 50 MB limit. Please upload smaller files or split into batches.",
+                )
+            input_files.append((fname, raw_bytes))
+    finally:
+        for f in upload_list:
+            try:
+                await f.close()
+            except Exception:
+                pass
+
+    return input_files
 
 BASE_DIR = Path(__file__).resolve().parent
 INDEX_HTML_PATH = BASE_DIR / "index.html"
@@ -44,7 +141,7 @@ CATEGORIES = {
 }
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 async def get_index():
     if not INDEX_HTML_PATH.exists():
         raise HTTPException(status_code=404, detail="index.html not found")
@@ -63,7 +160,7 @@ async def get_index():
     )
 
 
-@app.get("/tools")
+@app.api_route("/tools", methods=["GET", "HEAD"])
 async def get_tools_directory():
     if not INDEX_HTML_PATH.exists():
         raise HTTPException(status_code=404, detail="index.html not found")
@@ -138,12 +235,92 @@ async def get_info():
     }
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 async def health_check():
     return {
         "status": "ok",
         "libreoffice": converters.LIBREOFFICE_PATH is not None,
         "formats": 11,
+    }
+
+
+def _validate_conversion_params(
+    target_format: Optional[str],
+    target: Optional[str],
+    dpi: Optional[int],
+    image_quality: Optional[int],
+) -> Tuple[str, str, int, int]:
+    fmt = (target_format or target or "").strip().lower()
+    if not fmt:
+        raise HTTPException(status_code=400, detail="Missing target_format parameter.")
+
+    fmt_normalized = fmt.replace("jpeg", "jpg")
+    if fmt_normalized not in SUPPORTED_FORMATS and fmt not in SUPPORTED_FORMATS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported target format '{fmt}'. Choose from: {', '.join(sorted(SUPPORTED_FORMATS))}",
+        )
+
+    effective_dpi = 300 if dpi is None else dpi
+    if effective_dpi < 72 or effective_dpi > 600:
+        raise HTTPException(status_code=400, detail="dpi must be between 72 and 600.")
+
+    effective_quality = 95 if image_quality is None else image_quality
+    if effective_quality < 60 or effective_quality > 100:
+        raise HTTPException(status_code=400, detail="image_quality must be between 60 and 100.")
+
+    return fmt, fmt_normalized, effective_dpi, effective_quality
+
+
+def _inspect_zip_sync(raw: bytes, archive_filename: str) -> dict:
+    if not raw or not zipfile.is_zipfile(io.BytesIO(raw)):
+        raise ValueError("Uploaded file is not a valid ZIP archive.")
+
+    entries = []
+    max_preview_img_bytes = 8 * 1024 * 1024
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir() or info.filename.endswith("/") or info.filename.endswith("\\"):
+                    continue
+                name = converters.sanitize_filename(os.path.basename(info.filename))
+                full_path = info.filename
+                size = info.file_size
+                ext = Path(name).suffix.lower().lstrip(".")
+
+                entry_data = {
+                    "name": name,
+                    "path": full_path,
+                    "size": size,
+                    "ext": ext,
+                }
+
+                if ext in ("png", "jpg", "jpeg", "webp") and size <= max_preview_img_bytes:
+                    img_bytes = zf.read(info.filename)
+                    mime = f"image/{ext if ext != 'jpg' else 'jpeg'}"
+                    b64 = base64.b64encode(img_bytes).decode("ascii")
+                    entry_data["type"] = "image"
+                    entry_data["preview"] = f"data:{mime};base64,{b64}"
+                elif ext in ("txt", "csv", "md", "html"):
+                    txt_bytes = zf.read(info.filename)[:12000]
+                    try:
+                        txt = txt_bytes.decode("utf-8")
+                    except UnicodeDecodeError:
+                        txt = txt_bytes.decode("latin-1", errors="replace")
+                    entry_data["type"] = "text"
+                    entry_data["preview"] = txt[:3000]
+                else:
+                    entry_data["type"] = "other"
+                    entry_data["preview"] = None
+
+                entries.append(entry_data)
+    except (zipfile.BadZipFile, RuntimeError, zlib.error, EOFError) as zip_err:
+        raise ValueError(f"Invalid or corrupted ZIP archive: {zip_err}")
+
+    return {
+        "filename": converters.sanitize_filename(archive_filename or "archive.zip"),
+        "total_files": len(entries),
+        "entries": entries,
     }
 
 
@@ -159,55 +336,25 @@ async def universal_convert_endpoint(
     files: List[UploadFile] = File(default=[]),
     file: Optional[UploadFile] = File(default=None),
 ):
-    fmt = (target_format or target or "").strip().lower()
-    if not fmt:
-        raise HTTPException(status_code=400, detail="Missing target_format parameter.")
-
-    fmt_normalized = fmt.replace("jpeg", "jpg")
-    if fmt_normalized not in SUPPORTED_FORMATS and fmt not in SUPPORTED_FORMATS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported target format '{fmt}'. Choose from: {', '.join(sorted(SUPPORTED_FORMATS))}",
-        )
-
-    # Validate DPI
-    effective_dpi = 300 if dpi is None else dpi
-    if effective_dpi < 72 or effective_dpi > 600:
-        raise HTTPException(status_code=400, detail="dpi must be between 72 and 600.")
-
-    # Validate Image Quality
-    effective_quality = 95 if image_quality is None else image_quality
-    if effective_quality < 60 or effective_quality > 100:
-        raise HTTPException(status_code=400, detail="image_quality must be between 60 and 100.")
-
-    upload_list = list(files) if files else []
-    if file and file.filename:
-        upload_list.append(file)
-
-    if not upload_list:
-        raise HTTPException(status_code=400, detail="No files uploaded.")
-
-    # Read uploaded file contents into memory
-    input_files = []
-    for f in upload_list:
-        fname = f.filename or "document"
-        raw_bytes = await f.read()
-        if not raw_bytes:
-            raise HTTPException(status_code=400, detail=f"Uploaded file '{fname}' is empty.")
-        input_files.append((fname, raw_bytes))
+    fmt, fmt_normalized, effective_dpi, effective_quality = _validate_conversion_params(
+        target_format, target, dpi, image_quality
+    )
+    input_files = await _read_upload_list(files, file, empty_error_detail="No files uploaded.")
 
     primary_filename = input_files[0][0]
     base_name = converters.sanitize_base_name(primary_filename)
 
     try:
-        content, media_type, out_name, count = converters.universal_convert(
-            input_files,
-            fmt_normalized,
-            base_name,
-            dpi=effective_dpi,
-            image_quality=effective_quality,
-            page_range=page_range,
-        )
+        async with _get_heavy_semaphore():
+            content, media_type, out_name, count = await run_in_threadpool(
+                converters.universal_convert,
+                input_files,
+                fmt_normalized,
+                base_name,
+                dpi=effective_dpi,
+                image_quality=effective_quality,
+                page_range=page_range,
+            )
         safe_out_name = converters.sanitize_filename(out_name)
         return Response(
             content=content,
@@ -239,48 +386,21 @@ async def batch_convert_endpoint(
     files: List[UploadFile] = File(default=[]),
     file: Optional[UploadFile] = File(default=None),
 ):
-    fmt = (target_format or target or "").strip().lower()
-    if not fmt:
-        raise HTTPException(status_code=400, detail="Missing target_format parameter.")
-
-    fmt_normalized = fmt.replace("jpeg", "jpg")
-    if fmt_normalized not in SUPPORTED_FORMATS and fmt not in SUPPORTED_FORMATS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported target format '{fmt}'. Choose from: {', '.join(sorted(SUPPORTED_FORMATS))}",
-        )
-
-    effective_dpi = 300 if dpi is None else dpi
-    if effective_dpi < 72 or effective_dpi > 600:
-        raise HTTPException(status_code=400, detail="dpi must be between 72 and 600.")
-
-    effective_quality = 95 if image_quality is None else image_quality
-    if effective_quality < 60 or effective_quality > 100:
-        raise HTTPException(status_code=400, detail="image_quality must be between 60 and 100.")
-
-    upload_list = list(files) if files else []
-    if file and file.filename:
-        upload_list.append(file)
-
-    if not upload_list:
-        raise HTTPException(status_code=400, detail="No files uploaded.")
-
-    input_files = []
-    for f in upload_list:
-        fname = f.filename or "document"
-        raw_bytes = await f.read()
-        if not raw_bytes:
-            raise HTTPException(status_code=400, detail=f"Uploaded file '{fname}' is empty.")
-        input_files.append((fname, raw_bytes))
+    fmt, fmt_normalized, effective_dpi, effective_quality = _validate_conversion_params(
+        target_format, target, dpi, image_quality
+    )
+    input_files = await _read_upload_list(files, file, empty_error_detail="No files uploaded.")
 
     try:
-        content, media_type, out_name, count = converters.batch_convert(
-            input_files,
-            fmt_normalized,
-            dpi=effective_dpi,
-            image_quality=effective_quality,
-            page_range=page_range,
-        )
+        async with _get_heavy_semaphore():
+            content, media_type, out_name, count = await run_in_threadpool(
+                converters.batch_convert,
+                input_files,
+                fmt_normalized,
+                dpi=effective_dpi,
+                image_quality=effective_quality,
+                page_range=page_range,
+            )
         safe_out_name = converters.sanitize_filename(out_name)
         return Response(
             content=content,
@@ -320,38 +440,27 @@ async def preview_editable_endpoint(
     target: Optional[str] = Form(default=None),
     page_range: Optional[str] = Form(default=None),
 ):
-    fmt = target_format or target
+    fmt = (target_format or target or "").strip()
     if not fmt:
         raise HTTPException(status_code=400, detail="Missing target_format parameter.")
 
-    fmt_normalized = fmt.lower().strip().replace("jpeg", "jpg")
+    fmt_normalized = fmt.lower().replace("jpeg", "jpg")
     if fmt_normalized not in SUPPORTED_FORMATS:
         raise HTTPException(
             status_code=400,
             detail=f"Unsupported target format '{fmt}'. Choose from: {', '.join(sorted(SUPPORTED_FORMATS))}",
         )
 
-    upload_list = list(files) if files else []
-    if file and file.filename:
-        upload_list.append(file)
-
-    if not upload_list:
-        raise HTTPException(status_code=400, detail="No files uploaded.")
-
-    input_files = []
-    for f in upload_list:
-        fname = f.filename or "document"
-        raw_bytes = await f.read()
-        if not raw_bytes:
-            raise HTTPException(status_code=400, detail=f"Uploaded file '{fname}' is empty.")
-        input_files.append((fname, raw_bytes))
+    input_files = await _read_upload_list(files, file, empty_error_detail="No files uploaded.")
 
     try:
-        preview_data = converters.preview_editable(
-            input_files,
-            fmt_normalized,
-            page_range=page_range,
-        )
+        async with _get_heavy_semaphore():
+            preview_data = await run_in_threadpool(
+                converters.preview_editable,
+                input_files,
+                fmt_normalized,
+                page_range=page_range,
+            )
         return JSONResponse(content=preview_data)
     except ValueError as val_err:
         raise HTTPException(status_code=400, detail=str(val_err))
@@ -366,34 +475,22 @@ async def preview_editable_endpoint(
 @app.post("/export-edited")
 async def export_edited_endpoint(payload: ExportEditedPayload):
     fmt = payload.target_format
-    if not fmt:
-        raise HTTPException(status_code=400, detail="Missing target_format.")
-
-    fmt_normalized = fmt.lower().strip().replace("jpeg", "jpg")
-    if fmt_normalized not in SUPPORTED_FORMATS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported target format '{fmt}'. Choose from: {', '.join(sorted(SUPPORTED_FORMATS))}",
-        )
-
-    effective_dpi = 300 if payload.dpi is None else payload.dpi
-    if effective_dpi < 72 or effective_dpi > 600:
-        raise HTTPException(status_code=400, detail="dpi must be between 72 and 600.")
-
-    effective_quality = 95 if payload.image_quality is None else payload.image_quality
-    if effective_quality < 60 or effective_quality > 100:
-        raise HTTPException(status_code=400, detail="image_quality must be between 60 and 100.")
+    _, fmt_normalized, effective_dpi, effective_quality = _validate_conversion_params(
+        fmt, None, payload.dpi, payload.image_quality
+    )
 
     try:
-        content, media_type, out_name, count = converters.export_edited(
-            mode=payload.mode,
-            filename=payload.filename or "edited_document",
-            target_format=fmt_normalized,
-            content=payload.content,
-            sheets=payload.sheets,
-            dpi=effective_dpi,
-            image_quality=effective_quality,
-        )
+        async with _get_heavy_semaphore():
+            content, media_type, out_name, count = await run_in_threadpool(
+                converters.export_edited,
+                mode=payload.mode,
+                filename=payload.filename or "edited_document",
+                target_format=fmt_normalized,
+                content=payload.content,
+                sheets=payload.sheets,
+                dpi=effective_dpi,
+                image_quality=effective_quality,
+            )
         safe_out_name = converters.sanitize_filename(out_name)
         return Response(
             content=content,
@@ -415,55 +512,28 @@ async def export_edited_endpoint(payload: ExportEditedPayload):
 @app.post("/inspect-zip")
 async def inspect_zip_endpoint(file: UploadFile = File(...)):
     """Inspects contents of a ZIP archive and extracts previews for images/texts."""
-    raw = await file.read()
-    if not raw or not zipfile.is_zipfile(io.BytesIO(raw)):
+    try:
+        raw = await file.read()
+        if len(raw) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="ZIP archive exceeds the 50 MB size limit.")
+    finally:
+        try:
+            await file.close()
+        except Exception:
+            pass
+
+    if not raw:
         raise HTTPException(status_code=400, detail="Uploaded file is not a valid ZIP archive.")
 
     try:
-        entries = []
-        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
-            for info in zf.infolist():
-                if info.is_dir() or info.filename.endswith("/") or info.filename.endswith("\\"):
-                    continue
-                name = converters.sanitize_filename(os.path.basename(info.filename))
-                full_path = info.filename
-                size = info.file_size
-                ext = Path(name).suffix.lower().lstrip(".")
-
-                entry_data = {
-                    "name": name,
-                    "path": full_path,
-                    "size": size,
-                    "ext": ext,
-                }
-
-                # Generate preview if image
-                if ext in ("png", "jpg", "jpeg", "webp"):
-                    img_bytes = zf.read(info.filename)
-                    mime = f"image/{ext if ext != 'jpg' else 'jpeg'}"
-                    b64 = base64.b64encode(img_bytes).decode("ascii")
-                    entry_data["type"] = "image"
-                    entry_data["preview"] = f"data:{mime};base64,{b64}"
-                # Text/data preview
-                elif ext in ("txt", "csv", "md", "html"):
-                    txt_bytes = zf.read(info.filename)
-                    try:
-                        txt = txt_bytes.decode("utf-8")
-                    except UnicodeDecodeError:
-                        txt = txt_bytes.decode("latin-1", errors="replace")
-                    entry_data["type"] = "text"
-                    entry_data["preview"] = txt[:3000]
-                else:
-                    entry_data["type"] = "other"
-                    entry_data["preview"] = None
-
-                entries.append(entry_data)
-
-        return JSONResponse(content={
-            "filename": converters.sanitize_filename(file.filename or "archive.zip"),
-            "total_files": len(entries),
-            "entries": entries,
-        })
+        async with _get_heavy_semaphore():
+            result = await run_in_threadpool(_inspect_zip_sync, raw, file.filename or "archive.zip")
+        return JSONResponse(content=result)
+    except ValueError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as e:
+        logger.error(f"ZIP inspection error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"ZIP inspection error: {str(e)}")
     finally:
         del raw
         gc.collect()
@@ -477,20 +547,12 @@ async def preview_pdf_pages_endpoint(
     """
     Renders up to the first 15 pages of a PDF document at 130 DPI JPEG as base64 data URLs.
     """
-    upload_list = list(files) if files else []
-    if file and file.filename:
-        upload_list.append(file)
-
-    if not upload_list:
-        raise HTTPException(status_code=400, detail="No PDF file uploaded.")
-
-    target_file = upload_list[0]
-    raw = await target_file.read()
-    if not raw:
-        raise HTTPException(status_code=400, detail=f"Uploaded file '{target_file.filename}' is empty.")
+    input_files = await _read_upload_list(files, file, empty_error_detail="No PDF file uploaded.")
+    raw = input_files[0][1]
 
     try:
-        preview_data = converters.preview_pdf_pages(raw)
+        async with _get_heavy_semaphore():
+            preview_data = await run_in_threadpool(converters.preview_pdf_pages, raw)
         return JSONResponse(content=preview_data)
     except ValueError as val_err:
         raise HTTPException(status_code=400, detail=str(val_err))
@@ -498,7 +560,7 @@ async def preview_pdf_pages_endpoint(
         logger.error(f"PDF page preview error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"PDF page preview error: {str(e)}")
     finally:
-        del raw
+        del input_files, raw
         gc.collect()
 
 
@@ -507,21 +569,29 @@ async def preview_pdf_pages_endpoint(
 @app.post("/convert/pdf-to-png")
 async def convert_pdf_to_png_endpoint(file: UploadFile = File(...)):
     if not file.filename or not file.filename.lower().endswith(".pdf"):
+        await file.close()
         raise HTTPException(status_code=400, detail="Uploaded file must be a PDF document.")
-    data = await file.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    input_files = await _read_upload_list([], file, empty_error_detail="Uploaded file is empty.")
+    fname, data = input_files[0]
     try:
-        base_name = converters.sanitize_base_name(file.filename)
-        content, media_type, out_name, page_cnt = converters.pdf_to_png(data, base_name)
+        base_name = converters.sanitize_base_name(fname)
+        async with _get_heavy_semaphore():
+            content, media_type, out_name, page_cnt = await run_in_threadpool(
+                converters.pdf_to_png, data, base_name
+            )
         safe_out_name = converters.sanitize_filename(out_name)
         return Response(
             content=content,
             media_type=media_type,
             headers={"Content-Disposition": f'attachment; filename="{safe_out_name}"', "X-Page-Count": str(page_cnt)},
         )
+    except ValueError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as e:
+        logger.error(f"PDF to PNG error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Conversion error: {str(e)}")
     finally:
-        del data
+        del input_files, data
         gc.collect()
 
 
@@ -530,32 +600,29 @@ async def convert_image_to_pdf_endpoint(
     files: List[UploadFile] = File(default=[]),
     file: Optional[UploadFile] = File(default=None),
 ):
-    upload_list = list(files) if files else []
-    if file and file.filename:
-        upload_list.append(file)
-    if not upload_list:
-        raise HTTPException(status_code=400, detail="No image file(s) provided.")
-
+    image_tuples = await _read_upload_list(files, file, empty_error_detail="No image file(s) provided.")
     allowed_exts = {".png", ".jpg", ".jpeg", ".webp"}
-    image_tuples = []
-    for f in upload_list:
-        f_name = f.filename or "image"
+    for f_name, _ in image_tuples:
         if Path(f_name).suffix.lower() not in allowed_exts:
             raise HTTPException(status_code=400, detail=f"Unsupported format '{Path(f_name).suffix}' for '{f_name}'")
-        raw = await f.read()
-        if not raw:
-            raise HTTPException(status_code=400, detail=f"File '{f_name}' is empty.")
-        image_tuples.append((f_name, raw))
 
     try:
         base_name = converters.sanitize_base_name(image_tuples[0][0])
-        content, media_type, out_name, cnt = converters.images_to_pdf(image_tuples, base_name)
+        async with _get_heavy_semaphore():
+            content, media_type, out_name, cnt = await run_in_threadpool(
+                converters.images_to_pdf, image_tuples, base_name
+            )
         safe_out_name = converters.sanitize_filename(out_name)
         return Response(
             content=content,
             media_type=media_type,
             headers={"Content-Disposition": f'attachment; filename="{safe_out_name}"', "X-Page-Count": str(cnt)},
         )
+    except ValueError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as e:
+        logger.error(f"Image to PDF error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Conversion error: {str(e)}")
     finally:
         del image_tuples
         gc.collect()
@@ -564,48 +631,64 @@ async def convert_image_to_pdf_endpoint(
 @app.post("/convert/xlsx-to-docx")
 async def convert_xlsx_to_docx_endpoint(file: UploadFile = File(...)):
     if not file.filename or not file.filename.lower().endswith(".xlsx"):
+        await file.close()
         raise HTTPException(status_code=400, detail="Uploaded file must be an Excel (.xlsx) spreadsheet.")
-    data = await file.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    input_files = await _read_upload_list([], file, empty_error_detail="Uploaded file is empty.")
+    fname, data = input_files[0]
     try:
-        base_name = converters.sanitize_base_name(file.filename)
-        content, media_type, out_name, cnt = converters.xlsx_to_docx(data, base_name)
+        base_name = converters.sanitize_base_name(fname)
+        async with _get_heavy_semaphore():
+            content, media_type, out_name, cnt = await run_in_threadpool(
+                converters.xlsx_to_docx, data, base_name
+            )
         safe_out_name = converters.sanitize_filename(out_name)
         return Response(
             content=content,
             media_type=media_type,
             headers={"Content-Disposition": f'attachment; filename="{safe_out_name}"', "X-Sheet-Count": str(cnt)},
         )
+    except ValueError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as e:
+        logger.error(f"XLSX to DOCX error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Conversion error: {str(e)}")
     finally:
-        del data
+        del input_files, data
         gc.collect()
 
 
 @app.post("/convert/docx-to-xlsx")
 async def convert_docx_to_xlsx_endpoint(file: UploadFile = File(...)):
     if not file.filename or not file.filename.lower().endswith(".docx"):
+        await file.close()
         raise HTTPException(status_code=400, detail="Uploaded file must be a Word (.docx) document.")
-    data = await file.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    input_files = await _read_upload_list([], file, empty_error_detail="Uploaded file is empty.")
+    fname, data = input_files[0]
     try:
-        base_name = converters.sanitize_base_name(file.filename)
-        content, media_type, out_name, cnt = converters.docx_to_xlsx(data, base_name)
+        base_name = converters.sanitize_base_name(fname)
+        async with _get_heavy_semaphore():
+            content, media_type, out_name, cnt = await run_in_threadpool(
+                converters.docx_to_xlsx, data, base_name
+            )
         safe_out_name = converters.sanitize_filename(out_name)
         return Response(
             content=content,
             media_type=media_type,
             headers={"Content-Disposition": f'attachment; filename="{safe_out_name}"', "X-Table-Count": str(cnt)},
         )
+    except ValueError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+    except Exception as e:
+        logger.error(f"DOCX to XLSX error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=f"Conversion error: {str(e)}")
     finally:
-        del data
+        del input_files, data
         gc.collect()
 
 
 # --- Programmatic SEO Landing Pages (Must be registered last to avoid shadowing) ---
 
-@app.get("/{route_slug}")
+@app.api_route("/{route_slug}", methods=["GET", "HEAD"])
 async def get_seo_landing_page(route_slug: str):
     if route_slug not in seo_catalog.SEO_ROUTES:
         raise HTTPException(status_code=404, detail="Page not found")

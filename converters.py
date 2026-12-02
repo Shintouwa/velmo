@@ -89,14 +89,14 @@ def get_ocr_engine():
     global _ocr_engine
     if _ocr_engine is None:
         from rapidocr_onnxruntime import RapidOCR
-        logger.info("Initializing lazy singleton RapidOCR engine (1 thread, bounded tensor size)...")
+        logger.info("Initializing lazy singleton RapidOCR engine (1 thread, bounded max-side tensor size)...")
         _ocr_engine = RapidOCR(
             intra_op_num_threads=1,
             inter_op_num_threads=1,
             use_cls=False,
             max_side_len=1120,
-            det_limit_side_len=736,
-            det_limit_type="min",
+            det_limit_side_len=1120,
+            det_limit_type="max",
             det_box_thresh=0.35,
             det_thresh=0.25,
             rec_batch_num=1,
@@ -247,9 +247,15 @@ def validate_input_file(filename: str, raw_bytes: bytes) -> None:
     if not raw_bytes:
         raise ValueError(f"Uploaded file '{filename}' is empty.")
 
-    ext = Path(filename).suffix.lower().lstrip(".").replace("jpeg", "jpg")
+    raw_ext = Path(filename).suffix.lower().lstrip(".")
+    ext = raw_ext.replace("jpeg", "jpg")
     if not ext:
         raise ValueError(f"Uploaded file '{filename}' has no file extension.")
+
+    if ext in ("doc", "xls", "ppt") and raw_bytes[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+        raise ValueError(
+            f"Legacy binary .{ext.upper()} files are not supported directly. Please save '{filename}' as .DOCX, .XLSX, or .PPTX."
+        )
 
     if ext not in SUPPORTED_FORMATS:
         raise ValueError(
@@ -258,14 +264,25 @@ def validate_input_file(filename: str, raw_bytes: bytes) -> None:
 
     # Check structural integrity per format
     if ext == "pdf":
+        doc = None
         try:
             doc = fitz.open(stream=raw_bytes, filetype="pdf")
+            if getattr(doc, "needs_pass", False):
+                raise ValueError(
+                    f"PDF file '{filename}' is password-protected or encrypted. Please unlock it first."
+                )
             if len(doc) == 0:
-                doc.close()
                 raise ValueError("PDF document has 0 pages or is empty.")
-            doc.close()
+        except ValueError:
+            raise
         except Exception as e:
             raise ValueError(f"Invalid or corrupted PDF file '{filename}': {e}")
+        finally:
+            if doc is not None:
+                try:
+                    doc.close()
+                except Exception:
+                    pass
 
     elif ext == "docx":
         try:
@@ -274,11 +291,17 @@ def validate_input_file(filename: str, raw_bytes: bytes) -> None:
             raise ValueError(f"Invalid or corrupted DOCX file '{filename}': {e}")
 
     elif ext == "xlsx":
+        wb = None
         try:
             wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
-            wb.close()
         except Exception as e:
             raise ValueError(f"Invalid or corrupted XLSX file '{filename}': {e}")
+        finally:
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
 
     elif ext == "pptx":
         try:
@@ -290,6 +313,17 @@ def validate_input_file(filename: str, raw_bytes: bytes) -> None:
         try:
             with Image.open(io.BytesIO(raw_bytes)) as im:
                 im.verify()
+            with Image.open(io.BytesIO(raw_bytes)) as im:
+                w, h = im.size
+                if w <= 0 or h <= 0:
+                    raise ValueError(f"Invalid image dimensions ({w}x{h}) in '{filename}'.")
+                if w * h > 40_000_000:
+                    raise ValueError(
+                        f"Image '{filename}' resolution ({w}x{h}) exceeds the 40-megapixel safety limit."
+                    )
+                im.load()
+        except ValueError:
+            raise
         except Exception as e:
             raise ValueError(f"Invalid or corrupted image file '{filename}': {e}")
 
@@ -419,14 +453,22 @@ def extract_ocr_items(image_bytes: bytes) -> List[dict]:
     """Normalizes EXIF orientation & alpha, then runs RapidOCR and returns parsed box items."""
     ocr_bytes = None
     try:
-        ocr_bytes, _, _ = _normalize_image_bytes(
-            image_bytes,
-            flatten_alpha=True,
-            target_format="PNG",
-            max_side=1600,
-        )
+        try:
+            ocr_bytes, _, _ = _normalize_image_bytes(
+                image_bytes,
+                flatten_alpha=True,
+                target_format="PNG",
+                max_side=1120,
+            )
+        except Exception as img_err:
+            raise ValueError(f"Cannot decode image for OCR: {img_err}")
+
         ocr = get_ocr_engine()
-        res, _ = ocr(ocr_bytes)
+        try:
+            res, _ = ocr(ocr_bytes)
+        except Exception as ocr_err:
+            logger.warning(f"RapidOCR inference skipped due to image/runtime error: {ocr_err}")
+            return []
         if not res:
             return []
 
@@ -591,7 +633,10 @@ def pdf_to_images(
     def _render_page(page, idx: int) -> Tuple[str, bytes]:
         # Always flatten page canvas onto white paper (alpha=False) to prevent
         # transparent/black-box artifacts on dark viewers, JPG, and WEBP.
-        pix = page.get_pixmap(dpi=dpi, alpha=False)
+        # Bound oversized CAD/poster page dimensions so 512MB RAM never overflows.
+        max_pt = max(float(page.rect.width), float(page.rect.height), 1.0)
+        safe_dpi = min(dpi, max(72, int(7200.0 * 72.0 / max_pt)))
+        pix = page.get_pixmap(dpi=safe_dpi, alpha=False)
         try:
             if target_fmt == "png":
                 return f"{base_name}_page_{idx:02d}.png", pix.tobytes("png")
@@ -621,8 +666,7 @@ def pdf_to_images(
                 fname, img_bytes = _render_page(page, idx)
                 zf.writestr(fname, img_bytes)
                 del img_bytes
-                if idx % 3 == 0:
-                    _release_pdf_memory()
+                _release_pdf_memory()
         return zip_buf.getvalue(), "application/zip", f"{base_name}_{target_fmt}_pages.zip", page_count
     finally:
         doc.close()
@@ -2202,15 +2246,28 @@ def pdf_to_docx(pdf_bytes: bytes, base_name: str) -> Tuple[bytes, str, str, int]
             gc.collect()
 
             cv = None
+            pdf2docx_ok = False
             try:
                 cv = Converter(temp_pdf_path)
                 cv.convert(temp_docx_path, start=0, end=None)
+                pdf2docx_ok = os.path.exists(temp_docx_path) and os.path.getsize(temp_docx_path) > 0
+            except Exception as cv_err:
+                logger.warning(f"pdf2docx failed on '{base_name}', using PyMuPDF structured fallback: {cv_err}")
+                pdf2docx_ok = False
             finally:
                 if cv:
-                    cv.close()
+                    try:
+                        cv.close()
+                    except Exception:
+                        pass
                 gc.collect()
 
-            if not ocr_blocks_by_page:
+            if not pdf2docx_ok:
+                word_doc = _pdf_to_docx_pymupdf_fallback(pdf_bytes, ocr_blocks_by_page)
+                out_io = io.BytesIO()
+                word_doc.save(out_io)
+                docx_bytes = out_io.getvalue()
+            elif not ocr_blocks_by_page:
                 with open(temp_docx_path, "rb") as f:
                     docx_bytes = f.read()
             else:
@@ -2239,6 +2296,50 @@ def pdf_to_docx(pdf_bytes: bytes, base_name: str) -> Tuple[bytes, str, str, int]
         _release_pdf_memory()
 
     return docx_bytes, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", f"{base_name}.docx", 1
+
+
+def _pdf_to_docx_pymupdf_fallback(
+    pdf_bytes: bytes,
+    ocr_blocks_by_page: Dict[int, List[Dict[str, Any]]],
+) -> Document:
+    """Fallback PDF->DOCX reconstruction using PyMuPDF text/table extraction and OCR blocks when pdf2docx fails."""
+    word_doc = Document()
+    fb_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        for p_idx, page in enumerate(fb_doc):
+            if p_idx > 0:
+                word_doc.add_page_break()
+            if p_idx in ocr_blocks_by_page:
+                _append_ocr_blocks_to_docx(word_doc, ocr_blocks_by_page[p_idx])
+                continue
+            tabs = _find_pdf_tables(page)
+            table_bboxes = []
+            for tab in tabs:
+                grid = _extract_pdf_table_grid(page, tab)
+                if grid and len(grid) >= 2:
+                    table_bboxes.append(tab.bbox)
+                    n_cols = max((len(r) for r in grid), default=1)
+                    tbl = word_doc.add_table(rows=len(grid), cols=n_cols)
+                    tbl.style = "Table Grid"
+                    for r_i, row in enumerate(grid):
+                        for c_i in range(n_cols):
+                            tbl.cell(r_i, c_i).text = row[c_i] if c_i < len(row) else ""
+            for b in page.get_text("blocks"):
+                if len(b) > 6 and b[6] != 0:
+                    continue
+                b_rect = fitz.Rect(b[0], b[1], b[2], b[3])
+                b_area = max(b_rect.get_area(), 1.0)
+                if any(((b_rect & fitz.Rect(tb)).get_area() / b_area) > 0.35 for tb in table_bboxes):
+                    continue
+                txt = re.sub(r"\s*\n\s*", " ", (b[4] or "").strip())
+                if txt:
+                    word_doc.add_paragraph(txt)
+            if p_idx % 5 == 0:
+                _release_pdf_memory()
+    finally:
+        fb_doc.close()
+        _release_pdf_memory()
+    return word_doc
 
 
 def _find_pdf_tables(page):
@@ -3738,6 +3839,7 @@ def images_to_xlsx(image_list: List[Tuple[str, bytes]], base_name: str) -> Tuple
 
     out_io = io.BytesIO()
     wb.save(out_io)
+    wb.close()
     output_filename = f"{base_name}.xlsx" if len(image_list) == 1 else f"{base_name}_ocr.xlsx"
     return out_io.getvalue(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", output_filename, len(image_list)
 
@@ -9581,19 +9683,22 @@ def preview_editable(
 
         wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
         sheets = []
-        for ws in wb.worksheets:
-            sheet_rows = []
-            for row in ws.iter_rows(values_only=True):
-                if any(v is not None and str(v).strip() != "" for v in row):
-                    last_idx = max(i for i, v in enumerate(row) if v is not None and str(v).strip() != "")
-                    sheet_rows.append([("" if v is None else str(v)) for v in row[:last_idx + 1]])
-                else:
-                    sheet_rows.append([])
-            while sheet_rows and not sheet_rows[-1]:
-                sheet_rows.pop()
-            if not sheet_rows:
-                sheet_rows = [["", ""]]
-            sheets.append({"name": ws.title, "rows": sheet_rows})
+        try:
+            for ws in wb.worksheets:
+                sheet_rows = []
+                for row in ws.iter_rows(values_only=True):
+                    if any(v is not None and str(v).strip() != "" for v in row):
+                        last_idx = max(i for i, v in enumerate(row) if v is not None and str(v).strip() != "")
+                        sheet_rows.append([("" if v is None else str(v)) for v in row[:last_idx + 1]])
+                    else:
+                        sheet_rows.append([])
+                while sheet_rows and not sheet_rows[-1]:
+                    sheet_rows.pop()
+                if not sheet_rows:
+                    sheet_rows = [["", ""]]
+                sheets.append({"name": ws.title, "rows": sheet_rows})
+        finally:
+            wb.close()
 
         if not sheets:
             sheets = [{"name": "Sheet 1", "rows": [["", ""]]}]
@@ -9653,50 +9758,56 @@ def export_edited(
             sheets_data = [{"name": "Sheet 1", "rows": [[""]]}]
 
         wb = openpyxl.Workbook()
-        default_sheet = wb.active
-        used_titles: Set[str] = set()
+        try:
+            default_sheet = wb.active
+            used_titles: Set[str] = set()
 
-        thin_border = Border(
-            left=Side(style='thin', color='CBD5E1'),
-            right=Side(style='thin', color='CBD5E1'),
-            top=Side(style='thin', color='CBD5E1'),
-            bottom=Side(style='thin', color='CBD5E1'),
-        )
-        header_fill = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
+            thin_border = Border(
+                left=Side(style='thin', color='CBD5E1'),
+                right=Side(style='thin', color='CBD5E1'),
+                top=Side(style='thin', color='CBD5E1'),
+                bottom=Side(style='thin', color='CBD5E1'),
+            )
+            header_fill = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
 
-        for idx, sheet_info in enumerate(sheets_data):
-            title = sanitize_sheet_title(sheet_info.get("name") or f"Sheet {idx+1}", used_titles)
-            if idx == 0:
-                ws = default_sheet
-                ws.title = title
-            else:
-                ws = wb.create_sheet(title=title)
+            for idx, sheet_info in enumerate(sheets_data):
+                title = sanitize_sheet_title((sheet_info or {}).get("name") or f"Sheet {idx+1}", used_titles)
+                if idx == 0:
+                    ws = default_sheet
+                    ws.title = title
+                else:
+                    ws = wb.create_sheet(title=title)
 
-            rows = sheet_info.get("rows", [])
-            for r_idx, row in enumerate(rows, start=1):
-                is_hdr = (r_idx == 1)
-                for c_idx, cell_val in enumerate(row, start=1):
-                    parsed = parse_numeric(str(cell_val) if cell_val is not None else "")
-                    cell = ws.cell(row=r_idx, column=c_idx, value=parsed)
-                    cell.border = thin_border
-                    if is_hdr:
-                        cell.font = Font(bold=True)
-                        cell.fill = header_fill
+                rows = (sheet_info or {}).get("rows", [])
+                for r_idx, row in enumerate(rows, start=1):
+                    if not isinstance(row, list):
+                        continue
+                    is_hdr = (r_idx == 1)
+                    for c_idx, cell_val in enumerate(row, start=1):
+                        parsed = parse_numeric(str(cell_val) if cell_val is not None else "")
+                        cell = ws.cell(row=r_idx, column=c_idx, value=parsed)
+                        cell.border = thin_border
+                        if is_hdr:
+                            cell.font = Font(bold=True)
+                            cell.fill = header_fill
 
-            for col in ws.columns:
-                max_len = 0
-                col_letter = get_column_letter(col[0].column)
-                for c in col:
-                    if c.value is not None:
-                        max_len = max(max_len, len(str(c.value)))
-                ws.column_dimensions[col_letter].width = min(max(max_len + 3, 10), 50)
+                for col in ws.columns:
+                    max_len = 0
+                    col_letter = get_column_letter(col[0].column)
+                    for c in col:
+                        if c.value is not None:
+                            max_len = max(max_len, len(str(c.value)))
+                    ws.column_dimensions[col_letter].width = min(max(max_len + 3, 10), 50)
 
-        out_io = io.BytesIO()
-        wb.save(out_io)
-        xlsx_bytes = out_io.getvalue()
+            sheet_count = len(wb.worksheets)
+            out_io = io.BytesIO()
+            wb.save(out_io)
+            xlsx_bytes = out_io.getvalue()
+        finally:
+            wb.close()
 
         if target == "xlsx":
-            return xlsx_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", f"{base_name}.xlsx", len(wb.worksheets)
+            return xlsx_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", f"{base_name}.xlsx", sheet_count
         elif target == "csv":
             return xlsx_to_csv(xlsx_bytes, base_name)
         else:
@@ -9743,12 +9854,17 @@ def preview_pdf_pages(pdf_bytes: bytes, max_pages: int = 15, dpi: int = 130) -> 
         limit = min(total_pages, max_pages)
         for i in range(limit):
             page = doc[i]
-            # Render page at specified DPI (130) without alpha for crisp, compact JPEG
-            pix = page.get_pixmap(dpi=dpi, alpha=False)
+            max_pt = max(float(page.rect.width), float(page.rect.height), 1.0)
+            safe_dpi = min(dpi, max(72, int(2400.0 * 72.0 / max_pt)))
+            # Render page at bounded DPI (up to 130) without alpha for crisp, compact JPEG
+            pix = page.get_pixmap(dpi=safe_dpi, alpha=False)
             img_bytes = pix.tobytes("jpeg", jpg_quality=88)
             del pix
             b64_str = base64.b64encode(img_bytes).decode("ascii")
+            del img_bytes
             pages_b64.append(f"data:image/jpeg;base64,{b64_str}")
+            if (i + 1) % 3 == 0:
+                _release_pdf_memory()
 
         return {
             "total_pages": total_pages,

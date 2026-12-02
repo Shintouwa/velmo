@@ -1,6 +1,7 @@
 import io
 import json
 import os
+from pathlib import Path
 import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -1004,11 +1005,21 @@ def generate_og_image() -> bytes:
         fill=(255, 255, 255)
     )
 
-    # Typography fonts fallback
+    # Typography fonts fallback (bundled DejaVuSans first for Linux/Render fidelity)
     font_large = None
     font_sub = None
     font_small = None
-    for name in ["segoeui.ttf", "arial.ttf", "calibri.ttf", "DejaVuSans.ttf"]:
+    bundled_dir = Path(__file__).resolve().parent / "fonts"
+    font_candidates = [
+        str(bundled_dir / "DejaVuSans.ttf"),
+        str(bundled_dir / "DejaVuSans-Bold.ttf"),
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "segoeui.ttf",
+        "arial.ttf",
+        "calibri.ttf",
+        "DejaVuSans.ttf",
+    ]
+    for name in font_candidates:
         try:
             font_large = ImageFont.truetype(name, 54)
             font_sub = ImageFont.truetype(name, 26)

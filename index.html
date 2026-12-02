@@ -2629,6 +2629,9 @@
     let editSheets = []; // [{ name: "...", rows: [[...]] }]
     let currentSheetIndex = 0;
     let selectedGridRow = null;
+    let activeThumbUrls = [];
+    let isRequestInFlight = false;
+    let previewGeneration = 0;
 
     // DOM Elements
     const dropzone = document.getElementById('dropzone');
@@ -2704,15 +2707,30 @@
       html: 'HTML (.html)'
     };
 
+    function safeStorageGet(key, fallback) {
+      try {
+        return localStorage.getItem(key) || fallback;
+      } catch (_) {
+        return fallback;
+      }
+    }
+
+    function safeStorageSet(key, value) {
+      try {
+        localStorage.setItem(key, value);
+      } catch (_) {}
+    }
+
     // --- Theme Toggle (Dark / Light saved in localStorage) ---
     function initTheme() {
-      const saved = localStorage.getItem('velmo_theme') || localStorage.getItem('doc_converter_theme') || 'dark';
-      applyTheme(saved);
+      const saved = safeStorageGet('velmo_theme', '') || safeStorageGet('doc_converter_theme', 'dark');
+      applyTheme(saved === 'light' ? 'light' : 'dark');
     }
 
     function applyTheme(theme) {
       document.documentElement.setAttribute('data-theme', theme);
-      localStorage.setItem('velmo_theme', theme);
+      safeStorageSet('velmo_theme', theme);
+      if (!themeToggleIcon || !themeToggleText) return;
       if (theme === 'dark') {
         themeToggleIcon.innerHTML = `<svg class="ui-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`;
         document.querySelector('meta[name="theme-color"]')?.setAttribute('content', '#09090B');
@@ -2724,19 +2742,144 @@
       }
     }
 
-    themeToggleBtn.addEventListener('click', () => {
+    themeToggleBtn?.addEventListener('click', () => {
       const current = document.documentElement.getAttribute('data-theme') || 'dark';
       applyTheme(current === 'dark' ? 'light' : 'dark');
     });
 
     initTheme();
 
+    // --- Network & Error Helpers ---
+    async function readErrorMessage(res) {
+      if (!res) {
+        return 'Could not reach the server. Please check your connection and try again.';
+      }
+      const status = typeof res.status === 'number' ? res.status : 0;
+      let rawText = '';
+      try {
+        rawText = await res.text();
+      } catch (_) {
+        rawText = '';
+      }
+
+      const trimmed = (rawText || '').trim();
+      if (trimmed) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === 'object') {
+            if (typeof parsed.detail === 'string' && parsed.detail.trim()) {
+              return parsed.detail.trim();
+            }
+            if (Array.isArray(parsed.detail) && parsed.detail.length > 0) {
+              const msgs = parsed.detail
+                .map(item => {
+                  if (typeof item === 'string') return item.trim();
+                  if (item && typeof item === 'object') {
+                    const loc = Array.isArray(item.loc) ? item.loc.filter(p => p !== 'body').join('.') : '';
+                    const msg = item.msg || item.message || '';
+                    return loc && msg ? `${loc}: ${msg}` : (msg || '');
+                  }
+                  return '';
+                })
+                .filter(Boolean);
+              if (msgs.length > 0) return msgs.join('; ');
+            }
+            if (typeof parsed.message === 'string' && parsed.message.trim()) {
+              return parsed.message.trim();
+            }
+            if (typeof parsed.error === 'string' && parsed.error.trim()) {
+              return parsed.error.trim();
+            }
+          }
+        } catch (_) {}
+      }
+
+      const looksLikeHtml = /<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>]|<title[\s>]/i.test(trimmed);
+      if (status === 502 || status === 503 || /bad gateway|service unavailable/i.test(trimmed)) {
+        return `Velmo's server was waking up or temporarily busy (HTTP ${status || 502}). Please try again in a few seconds.`;
+      }
+      if (status === 504 || /gateway time-?out/i.test(trimmed)) {
+        return 'The conversion took too long and timed out on the server (HTTP 504). Try fewer pages or a lower DPI setting.';
+      }
+      if (status === 413) {
+        return 'The uploaded file is too large for the server to process (HTTP 413).';
+      }
+      if (looksLikeHtml) {
+        return `The server returned an unexpected error page (HTTP ${status || 'unknown'}). Please try again in a moment.`;
+      }
+      if (!trimmed || /^internal server error$/i.test(trimmed)) {
+        if (status >= 500) {
+          return `Velmo encountered an internal server error (HTTP ${status}). Please try again.`;
+        }
+        return status ? `Request failed (HTTP ${status}).` : 'Request failed. Please try again.';
+      }
+      return trimmed.length > 320 ? `${trimmed.slice(0, 320)}...` : trimmed;
+    }
+
+    async function readJsonSafely(res) {
+      let rawText = '';
+      try {
+        rawText = await res.text();
+      } catch (_) {
+        throw new Error('Lost connection while reading the server response. Please try again.');
+      }
+      try {
+        return JSON.parse(rawText);
+      } catch (_) {
+        throw new Error('The server returned an unexpected non-JSON response. Please try again.');
+      }
+    }
+
+    async function fetchWithWakeupRetry(url, options, onRetryStatus) {
+      const maxRetries = 1;
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        let res;
+        try {
+          res = await fetch(url, options);
+        } catch (networkErr) {
+          if (attempt < maxRetries && (!networkErr || networkErr.name !== 'AbortError')) {
+            if (typeof onRetryStatus === 'function') {
+              onRetryStatus('Server waking up, retrying...');
+            }
+            await new Promise(resolve => setTimeout(resolve, 3000));
+            continue;
+          }
+          throw new Error('Could not reach the server. Please check your connection and try again.');
+        }
+
+        if ((res.status === 502 || res.status === 503) && attempt < maxRetries) {
+          try { await res.body?.cancel?.(); } catch (_) {}
+          if (typeof onRetryStatus === 'function') {
+            onRetryStatus('Server waking up, retrying...');
+          }
+          await new Promise(resolve => setTimeout(resolve, 3000));
+          continue;
+        }
+
+        return res;
+      }
+    }
+
+    function setBusyState(busy) {
+      isRequestInFlight = !!busy;
+      if (busy) {
+        if (convertBtn) convertBtn.disabled = true;
+        if (editPreviewBtn) editPreviewBtn.disabled = true;
+        if (exportEditedBtn) exportEditedBtn.disabled = true;
+        if (inspectResultBtn) inspectResultBtn.disabled = true;
+      } else {
+        if (exportEditedBtn) exportEditedBtn.disabled = false;
+        if (inspectResultBtn) inspectResultBtn.disabled = false;
+        updateActionButtons();
+      }
+    }
+
     // --- Helpers ---
     function formatBytes(bytes) {
-      if (!bytes || bytes === 0) return '0 Bytes';
+      if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '0 Bytes';
       const k = 1024;
       const sizes = ['Bytes', 'KB', 'MB', 'GB'];
-      const i = Math.floor(Math.log(bytes) / Math.log(k));
+      const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1);
       return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
     }
 
@@ -2765,16 +2908,21 @@
       errorStatus.classList.remove('hidden');
       errorStatus.classList.add('active');
       errorStatus.style.setProperty('display', 'flex', 'important');
-      errorStatus.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      try {
+        errorStatus.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      } catch (_) {}
     }
 
-    errorDismissBtn.addEventListener('click', (e) => {
+    errorDismissBtn?.addEventListener('click', (e) => {
       e.stopPropagation();
       hideAllStatus();
     });
 
     function detectFileFormat(file) {
-      const ext = file.name.slice(file.name.lastIndexOf('.')).toLowerCase().replace('.', '');
+      if (!file || typeof file.name !== 'string') return null;
+      const dotIdx = file.name.lastIndexOf('.');
+      if (dotIdx === -1 || dotIdx === file.name.length - 1) return null;
+      const ext = file.name.slice(dotIdx + 1).toLowerCase();
       if (ext === 'jpeg') return 'jpg';
       if (ext === 'doc') return 'docx';
       if (ext === 'xls') return 'xlsx';
@@ -2852,6 +3000,7 @@
     }
 
     function removeFile(idx) {
+      if (isRequestInFlight) return;
       selectedFiles.splice(idx, 1);
       computeDetectedFormat();
       if (selectedFiles.length === 0) {
@@ -2865,6 +3014,7 @@
     }
 
     function moveFile(from, to) {
+      if (isRequestInFlight) return;
       if (to < 0 || to >= selectedFiles.length) return;
       const tmp = selectedFiles[from];
       selectedFiles[from] = selectedFiles[to];
@@ -2873,38 +3023,49 @@
     }
 
     function clearAll() {
+      if (isRequestInFlight) return;
       selectedFiles = [];
       detectedFormat = null;
       selectedTarget = null;
-      fileInput.value = '';
+      if (fileInput) fileInput.value = '';
       hideAllStatus();
-      editWorkspace.style.display = 'none';
+      if (editWorkspace) editWorkspace.style.display = 'none';
       renderFileList();
       updateTargetButtons();
       updateOptionsVisibility();
       updateActionButtons();
     }
 
-    clearAllBtn.addEventListener('click', clearAll);
+    clearAllBtn?.addEventListener('click', clearAll);
 
     // Multi-image combine pills
-    combinePill.addEventListener('click', () => {
+    combinePill?.addEventListener('click', () => {
+      if (isRequestInFlight) return;
       combinePill.classList.add('active');
-      separatePill.classList.remove('active');
+      separatePill?.classList.remove('active');
       imageCombineMode = 'combine';
       updateActionButtons();
       updateDetectedFormatInfo();
     });
 
-    separatePill.addEventListener('click', () => {
+    separatePill?.addEventListener('click', () => {
+      if (isRequestInFlight) return;
       separatePill.classList.add('active');
-      combinePill.classList.remove('active');
+      combinePill?.classList.remove('active');
       imageCombineMode = 'separate';
       updateActionButtons();
       updateDetectedFormatInfo();
     });
 
+    function revokeThumbUrls() {
+      activeThumbUrls.forEach(u => {
+        try { URL.revokeObjectURL(u); } catch (_) {}
+      });
+      activeThumbUrls = [];
+    }
+
     function renderFileList() {
+      revokeThumbUrls();
       if (selectedFiles.length === 0) {
         filesContainer.style.display = 'none';
         batchToggleBar.style.display = 'none';
@@ -2913,7 +3074,7 @@
       }
 
       filesContainer.style.display = 'flex';
-      const totalSize = selectedFiles.reduce((acc, f) => acc + f.size, 0);
+      const totalSize = selectedFiles.reduce((acc, f) => acc + (f.size || 0), 0);
       filesCountSummary.textContent = `${selectedFiles.length} file${selectedFiles.length > 1 ? 's' : ''} selected • ${formatBytes(totalSize)}`;
 
       filesList.innerHTML = '';
@@ -2922,16 +3083,20 @@
       selectedFiles.forEach((file, idx) => {
         const item = document.createElement('div');
         item.className = 'file-item';
-        const ext = file.name.slice(file.name.lastIndexOf('.') + 1).toUpperCase();
+        const dotIdx = file.name.lastIndexOf('.');
+        const rawExt = (dotIdx !== -1 && dotIdx < file.name.length - 1) ? file.name.slice(dotIdx + 1) : 'FILE';
+        const ext = rawExt.toUpperCase();
+        const safeName = escapeHtml(file.name);
         const badgeClass = getBadgeClass(ext);
         const isImg = ['png', 'jpg', 'jpeg', 'webp'].includes(ext.toLowerCase());
 
         let thumbHtml = '';
         if (isImg && allImgs) {
           const u = URL.createObjectURL(file);
+          activeThumbUrls.push(u);
           thumbHtml = `<img src="${u}" class="file-thumb" alt="Thumb"/>`;
         } else {
-          thumbHtml = `<div class="file-badge ${badgeClass}">${ext}</div>`;
+          thumbHtml = `<div class="file-badge ${badgeClass}">${escapeHtml(ext)}</div>`;
         }
 
         const isMulti = selectedFiles.length > 1;
@@ -2941,7 +3106,7 @@
             ${isMulti ? `<span class="file-order">#${idx + 1}</span>` : ''}
             ${thumbHtml}
             <div class="file-meta">
-              <span class="file-name" title="${file.name}">${file.name}</span>
+              <span class="file-name" title="${safeName}">${safeName}</span>
               <span class="file-size">${formatBytes(file.size)}</span>
             </div>
           </div>
@@ -2955,10 +3120,10 @@
         `;
 
         if (isMulti && allImgs) {
-          item.querySelector('.move-up').addEventListener('click', (e) => { e.stopPropagation(); moveFile(idx, idx - 1); });
-          item.querySelector('.move-down').addEventListener('click', (e) => { e.stopPropagation(); moveFile(idx, idx + 1); });
+          item.querySelector('.move-up')?.addEventListener('click', (e) => { e.stopPropagation(); moveFile(idx, idx - 1); });
+          item.querySelector('.move-down')?.addEventListener('click', (e) => { e.stopPropagation(); moveFile(idx, idx + 1); });
         }
-        item.querySelector('.item-remove-btn').addEventListener('click', (e) => { e.stopPropagation(); removeFile(idx); });
+        item.querySelector('.item-remove-btn')?.addEventListener('click', (e) => { e.stopPropagation(); removeFile(idx); });
 
         filesList.appendChild(item);
       });
@@ -2985,7 +3150,7 @@
       } else if (detectedFormat === 'mixed') {
         detectedFormatInfo.textContent = `${selectedFiles.length} Files Queued`;
       } else {
-        detectedFormatInfo.textContent = `Input: ${detectedFormat.toUpperCase()}`;
+        detectedFormatInfo.textContent = `Input: ${(detectedFormat || 'FILE').toUpperCase()}`;
       }
     }
 
@@ -3060,10 +3225,12 @@
         return;
       }
 
-      convertBtn.disabled = false;
-      editPreviewBtn.disabled = false;
-      convertBtn.removeAttribute('title');
-      editPreviewBtn.removeAttribute('title');
+      convertBtn.disabled = isRequestInFlight;
+      editPreviewBtn.disabled = isRequestInFlight;
+      if (!isRequestInFlight) {
+        convertBtn.removeAttribute('title');
+        editPreviewBtn.removeAttribute('title');
+      }
 
       if (isBatchMode()) {
         btnLabel.textContent = `Batch Convert ${selectedFiles.length} Files to ${targetName} (ZIP)`;
@@ -3077,6 +3244,7 @@
     // Format button clicks
     document.querySelectorAll('.format-btn').forEach(btn => {
       btn.addEventListener('click', () => {
+        if (isRequestInFlight) return;
         selectedTarget = btn.dataset.fmt;
         document.querySelectorAll('.format-btn').forEach(b => b.classList.remove('active'));
         btn.classList.add('active');
@@ -3092,38 +3260,43 @@
       pill.addEventListener('click', () => {
         document.querySelectorAll('.dpi-pill').forEach(p => p.classList.remove('active'));
         pill.classList.add('active');
-        selectedDpi = parseInt(pill.dataset.dpi, 10);
+        selectedDpi = parseInt(pill.dataset.dpi, 10) || 300;
         selectedDpiLabel.textContent = `${selectedDpi} DPI`;
       });
     });
 
-    qualitySlider.addEventListener('input', (e) => {
-      selectedQuality = parseInt(e.target.value, 10);
+    qualitySlider?.addEventListener('input', (e) => {
+      selectedQuality = parseInt(e.target.value, 10) || 95;
       qualityLabel.textContent = `${selectedQuality}%`;
     });
 
     // Drag and drop events
     ['dragenter', 'dragover'].forEach(n => {
-      dropzone.addEventListener(n, (e) => { e.preventDefault(); e.stopPropagation(); dropzone.classList.add('dragover'); });
+      dropzone?.addEventListener(n, (e) => { e.preventDefault(); e.stopPropagation(); dropzone.classList.add('dragover'); });
     });
     ['dragleave', 'drop'].forEach(n => {
-      dropzone.addEventListener(n, (e) => { e.preventDefault(); e.stopPropagation(); dropzone.classList.remove('dragover'); });
+      dropzone?.addEventListener(n, (e) => { e.preventDefault(); e.stopPropagation(); dropzone.classList.remove('dragover'); });
     });
 
-    dropzone.addEventListener('drop', (e) => {
+    dropzone?.addEventListener('drop', (e) => {
+      if (isRequestInFlight) return;
       if (e.dataTransfer && e.dataTransfer.files) handleFiles(e.dataTransfer.files);
     });
-    dropzone.addEventListener('click', () => fileInput.click());
-    fileInput.addEventListener('change', (e) => {
+    dropzone?.addEventListener('click', (e) => {
+      if (isRequestInFlight || e.target === fileInput) return;
+      fileInput?.click();
+    });
+    fileInput?.addEventListener('click', (e) => e.stopPropagation());
+    fileInput?.addEventListener('change', (e) => {
+      if (isRequestInFlight) return;
       if (e.target.files && e.target.files.length > 0) handleFiles(e.target.files);
     });
 
     // --- Conversion Execution (No Forced Auto-Download!) ---
-    convertBtn.addEventListener('click', async () => {
-      if (!selectedTarget || selectedFiles.length === 0) return;
+    convertBtn?.addEventListener('click', async () => {
+      if (isRequestInFlight || !selectedTarget || selectedFiles.length === 0) return;
       hideAllStatus();
-      convertBtn.disabled = true;
-      editPreviewBtn.disabled = true;
+      setBusyState(true);
 
       const batch = isBatchMode();
       const targetName = FORMAT_NAMES[selectedTarget] || selectedTarget.toUpperCase();
@@ -3138,54 +3311,49 @@
       formData.append('target_format', selectedTarget);
       formData.append('dpi', selectedDpi);
       formData.append('image_quality', selectedQuality);
-      if (pageRangeInput.value.trim()) {
+      if (pageRangeInput && pageRangeInput.value.trim()) {
         formData.append('page_range', pageRangeInput.value.trim());
       }
       selectedFiles.forEach(f => formData.append('files', f));
 
       try {
-        const resp = await fetch(endpoint, { method: 'POST', body: formData });
+        const resp = await fetchWithWakeupRetry(
+          endpoint,
+          { method: 'POST', body: formData },
+          (msg) => showLoading(msg)
+        );
         if (!resp.ok) {
-          let errDetail = 'Conversion failed.';
-          try {
-            const j = await resp.json();
-            if (j && j.detail) errDetail = j.detail;
-          } catch (_) {
-            errDetail = await resp.text();
-          }
-          throw new Error(errDetail);
+          throw new Error(await readErrorMessage(resp));
         }
 
         let outName = batch ? `batch_converted_${selectedTarget}.zip` : `converted.${selectedTarget}`;
         const disp = resp.headers.get('Content-Disposition');
         if (disp && disp.includes('filename=')) {
-          const match = disp.match(/filename="?([^"]+)"?/);
-          if (match && match[1]) outName = match[1];
+          const match = disp.match(/filename="?([^";]+)"?/i);
+          if (match && match[1]) outName = match[1].trim();
         }
 
         const blob = await resp.blob();
         hideAllStatus();
-        convertBtn.disabled = false;
-        editPreviewBtn.disabled = false;
 
         // NOTE: STOP FORCED AUTO-DOWNLOAD!
         // Display result card prominently so user clicks Download when ready.
-        const ext = outName.split('.').pop().toLowerCase();
+        const ext = outName.includes('.') ? outName.split('.').pop().toLowerCase() : selectedTarget;
         const isZip = batch || ext === 'zip';
-        displayPreviewCard(blob, outName, ext, blob.size, isZip);
         addToHistory(blob, outName, ext, blob.size, isZip);
+        displayPreviewCard(blob, outName, ext, blob.size, isZip);
 
       } catch (err) {
-        convertBtn.disabled = false;
-        editPreviewBtn.disabled = false;
         hideAllStatus();
-        showError(err.message || 'An error occurred during conversion.');
+        showError((err && err.message) ? err.message : 'An error occurred during conversion.');
+      } finally {
+        setBusyState(false);
       }
     });
 
     // --- Prominent Preview & Edit First Execution ---
-    editPreviewBtn.addEventListener('click', async () => {
-      if (selectedFiles.length === 0) return;
+    editPreviewBtn?.addEventListener('click', async () => {
+      if (isRequestInFlight || selectedFiles.length === 0) return;
       hideAllStatus();
 
       if (!selectedTarget) {
@@ -3193,51 +3361,48 @@
         updateTargetButtons();
       }
 
-      convertBtn.disabled = true;
-      editPreviewBtn.disabled = true;
+      setBusyState(true);
 
       const targetName = FORMAT_NAMES[selectedTarget] || selectedTarget.toUpperCase();
       showLoading(`Extracting content for preview & editing (${targetName})...`);
 
       const formData = new FormData();
       formData.append('target_format', selectedTarget);
-      if (pageRangeInput.value.trim()) {
+      if (pageRangeInput && pageRangeInput.value.trim()) {
         formData.append('page_range', pageRangeInput.value.trim());
       }
       selectedFiles.forEach(f => formData.append('files', f));
 
       try {
-        const res = await fetch('/preview-editable', { method: 'POST', body: formData });
+        const res = await fetchWithWakeupRetry(
+          '/preview-editable',
+          { method: 'POST', body: formData },
+          (msg) => showLoading(msg)
+        );
         if (!res.ok) {
-          let errDetail = 'Failed to extract preview.';
-          try {
-            const j = await res.json();
-            if (j && j.detail) errDetail = j.detail;
-          } catch (_) {
-            errDetail = await res.text();
-          }
-          throw new Error(errDetail);
+          throw new Error(await readErrorMessage(res));
         }
 
-        const data = await res.json();
+        const data = await readJsonSafely(res);
         openEditorWorkspace(data);
-
         hideAllStatus();
-        convertBtn.disabled = false;
-        editPreviewBtn.disabled = false;
-
       } catch (err) {
         hideAllStatus();
-        convertBtn.disabled = false;
-        editPreviewBtn.disabled = false;
-        showError(err.message || 'Error extracting content for preview.');
+        showError((err && err.message) ? err.message : 'Error extracting content for preview.');
+      } finally {
+        setBusyState(false);
       }
     });
 
     function openEditorWorkspace(data) {
-      currentEditMode = data.mode;
+      if (!data || !editWorkspace) return;
+      currentEditMode = data.mode === 'table' ? 'table' : 'document';
       editFilename = data.filename || 'edited_document';
-      editTargetSelect.value = data.target_format || selectedTarget || 'docx';
+      const preferredFmt = (data.target_format || selectedTarget || 'docx').toLowerCase().replace('jpeg', 'jpg');
+      if (editTargetSelect) {
+        const hasOpt = Array.from(editTargetSelect.options).some(o => o.value === preferredFmt);
+        editTargetSelect.value = hasOpt ? preferredFmt : 'docx';
+      }
 
       if (currentEditMode === 'document') {
         docEditorContainer.style.display = 'flex';
@@ -3249,14 +3414,18 @@
         docEditorContainer.style.display = 'none';
         tableEditorContainer.style.display = 'flex';
         editModeBadge.textContent = 'Spreadsheet Grid';
-        editSheets = data.sheets || [{ name: 'Sheet 1', rows: [['']] }];
+        editSheets = (Array.isArray(data.sheets) && data.sheets.length > 0)
+          ? data.sheets
+          : [{ name: 'Sheet 1', rows: [['']] }];
         currentSheetIndex = 0;
         renderSheetTabs();
         renderGridTable();
       }
 
       editWorkspace.style.display = 'block';
-      editWorkspace.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      try {
+        editWorkspace.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } catch (_) {}
     }
 
     // --- Document Editor Word & Char Stats ---
@@ -3266,7 +3435,7 @@
       const words = text.trim() ? text.trim().split(/\s+/).length : 0;
       docEditStats.textContent = `${words.toLocaleString()} words • ${chars.toLocaleString()} characters`;
     }
-    docEditTextarea.addEventListener('input', updateDocStats);
+    docEditTextarea?.addEventListener('input', updateDocStats);
 
     // --- Spreadsheet Grid Functions ---
     function getExcelColumnLabel(idx) {
@@ -3303,9 +3472,9 @@
       if (!editSheets[currentSheetIndex]) return;
 
       const sheet = editSheets[currentSheetIndex];
-      const rows = sheet.rows || [];
+      const rows = Array.isArray(sheet.rows) ? sheet.rows : [];
       const rowCount = rows.length;
-      const colCount = Math.max(1, ...rows.map(r => r.length));
+      const colCount = rows.reduce((max, r) => Math.max(max, Array.isArray(r) ? r.length : 0), 1);
 
       tableStats.textContent = `${rowCount} rows × ${colCount} cols`;
 
@@ -3328,6 +3497,7 @@
       // Body rows
       const tbody = document.createElement('tbody');
       rows.forEach((row, rIdx) => {
+        const safeRow = Array.isArray(row) ? row : [];
         const tr = document.createElement('tr');
         tr.dataset.rIdx = rIdx;
 
@@ -3352,8 +3522,9 @@
           const input = document.createElement('input');
           input.type = 'text';
           input.className = 'cell-input';
-          input.value = (row[cIdx] !== undefined && row[cIdx] !== null) ? row[cIdx] : '';
+          input.value = (safeRow[cIdx] !== undefined && safeRow[cIdx] !== null) ? safeRow[cIdx] : '';
           input.addEventListener('input', (e) => {
+            if (!Array.isArray(sheet.rows[rIdx])) sheet.rows[rIdx] = [];
             while (sheet.rows[rIdx].length <= cIdx) {
               sheet.rows[rIdx].push('');
             }
@@ -3367,39 +3538,47 @@
       gridTable.appendChild(tbody);
     }
 
-    addRowBtn.addEventListener('click', () => {
+    addRowBtn?.addEventListener('click', () => {
       if (!editSheets[currentSheetIndex]) return;
       const sheet = editSheets[currentSheetIndex];
-      const colCount = Math.max(1, ...sheet.rows.map(r => r.length));
-      sheet.rows.push(new Array(colCount).fill(''));
+      const rows = Array.isArray(sheet.rows) ? sheet.rows : (sheet.rows = []);
+      const colCount = rows.reduce((max, r) => Math.max(max, Array.isArray(r) ? r.length : 0), 1);
+      rows.push(new Array(colCount).fill(''));
       renderGridTable();
     });
 
-    addColBtn.addEventListener('click', () => {
+    addColBtn?.addEventListener('click', () => {
       if (!editSheets[currentSheetIndex]) return;
       const sheet = editSheets[currentSheetIndex];
-      sheet.rows.forEach(r => r.push(''));
+      if (!Array.isArray(sheet.rows) || sheet.rows.length === 0) {
+        sheet.rows = [['']];
+      } else {
+        sheet.rows.forEach(r => { if (Array.isArray(r)) r.push(''); });
+      }
       renderGridTable();
     });
 
-    delRowBtn.addEventListener('click', () => {
+    delRowBtn?.addEventListener('click', () => {
       if (!editSheets[currentSheetIndex]) return;
       const sheet = editSheets[currentSheetIndex];
-      if (sheet.rows.length <= 1) {
+      if (!Array.isArray(sheet.rows) || sheet.rows.length <= 1) {
         sheet.rows = [['']];
         renderGridTable();
         return;
       }
-      const deleteIdx = (selectedGridRow !== null) ? selectedGridRow : (sheet.rows.length - 1);
+      const deleteIdx = (selectedGridRow !== null && selectedGridRow >= 0 && selectedGridRow < sheet.rows.length)
+        ? selectedGridRow
+        : (sheet.rows.length - 1);
       sheet.rows.splice(deleteIdx, 1);
       selectedGridRow = null;
       renderGridTable();
     });
 
     // --- Export Edited File Execution ---
-    exportEditedBtn.addEventListener('click', async () => {
+    exportEditedBtn?.addEventListener('click', async () => {
+      if (isRequestInFlight || !currentEditMode) return;
       hideAllStatus();
-      exportEditedBtn.disabled = true;
+      setBusyState(true);
 
       const targetFmt = editTargetSelect.value;
       const targetName = FORMAT_NAMES[targetFmt] || targetFmt.toUpperCase();
@@ -3420,51 +3599,49 @@
       }
 
       try {
-        const res = await fetch('/export-edited', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
+        const res = await fetchWithWakeupRetry(
+          '/export-edited',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          },
+          (msg) => showLoading(msg)
+        );
 
         if (!res.ok) {
-          let errDetail = 'Export failed.';
-          try {
-            const j = await res.json();
-            if (j && j.detail) errDetail = j.detail;
-          } catch (_) {
-            errDetail = await res.text();
-          }
-          throw new Error(errDetail);
+          throw new Error(await readErrorMessage(res));
         }
 
         let downloadName = `edited_${editFilename}.${targetFmt}`;
         const disp = res.headers.get('Content-Disposition');
         if (disp && disp.includes('filename=')) {
-          const match = disp.match(/filename="?([^"]+)"?/);
-          if (match && match[1]) downloadName = match[1];
+          const match = disp.match(/filename="?([^";]+)"?/i);
+          if (match && match[1]) downloadName = match[1].trim();
         }
 
         const blob = await res.blob();
         hideAllStatus();
-        exportEditedBtn.disabled = false;
 
-        const ext = downloadName.split('.').pop().toLowerCase();
-        displayPreviewCard(blob, downloadName, ext, blob.size, ext === 'zip');
+        const ext = downloadName.includes('.') ? downloadName.split('.').pop().toLowerCase() : targetFmt;
         addToHistory(blob, downloadName, ext, blob.size, ext === 'zip');
-
+        displayPreviewCard(blob, downloadName, ext, blob.size, ext === 'zip');
       } catch (err) {
         hideAllStatus();
-        exportEditedBtn.disabled = false;
-        showError(err.message || 'Error exporting edited file.');
+        showError((err && err.message) ? err.message : 'Error exporting edited file.');
+      } finally {
+        setBusyState(false);
       }
     });
 
-    closeEditBtn.addEventListener('click', () => {
-      editWorkspace.style.display = 'none';
+    closeEditBtn?.addEventListener('click', () => {
+      if (editWorkspace) editWorkspace.style.display = 'none';
     });
 
     // --- Result Card Display & Live Inspector ---
     async function displayPreviewCard(blob, filename, targetFmt, sizeBytes, isZip) {
+      if (!blob) return;
+      const myGen = ++previewGeneration;
       currentResultBlob = blob;
       currentResultName = filename;
       currentResultFmt = targetFmt;
@@ -3476,7 +3653,9 @@
       resultName.textContent = filename;
       resultSize.textContent = formatBytes(sizeBytes);
 
-      if (lastDownloadUrl) URL.revokeObjectURL(lastDownloadUrl);
+      if (lastDownloadUrl) {
+        try { URL.revokeObjectURL(lastDownloadUrl); } catch (_) {}
+      }
       lastDownloadUrl = URL.createObjectURL(blob);
       downloadBtn.href = lastDownloadUrl;
       downloadBtn.download = filename;
@@ -3489,7 +3668,7 @@
 
       // If output is a ZIP file, inspect its contents via /inspect-zip!
       if (isZip || filename.endsWith('.zip')) {
-        await renderZipInspector(blob, filename);
+        await renderZipInspector(blob, filename, myGen);
       } else if (['png', 'jpg', 'webp'].includes(targetFmt)) {
         const img = document.createElement('img');
         img.src = lastDownloadUrl;
@@ -3497,26 +3676,31 @@
         img.alt = filename;
         previewViewport.appendChild(img);
       } else if (targetFmt === 'pdf') {
-        await renderPdfPagesViewer(blob, filename);
+        await renderPdfPagesViewer(blob, filename, myGen);
       } else if (['txt', 'md', 'csv', 'html'].includes(targetFmt)) {
         try {
           const rawText = await blob.text();
+          if (myGen !== previewGeneration) return;
           const wrap = document.createElement('div');
           wrap.className = 'preview-code-wrap';
           wrap.textContent = rawText.slice(0, 10000);
           previewViewport.appendChild(wrap);
         } catch (_) {
-          renderFallbackNotice(targetFmt, filename);
+          if (myGen === previewGeneration) renderFallbackNotice(targetFmt, filename);
         }
       } else {
         renderFallbackNotice(targetFmt, filename);
       }
 
-      resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      if (myGen === previewGeneration) {
+        try {
+          resultCard.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        } catch (_) {}
+      }
     }
 
     // Render PDF page-by-page image preview using POST /preview-pdf-pages
-    async function renderPdfPagesViewer(blob, pdfFilename) {
+    async function renderPdfPagesViewer(blob, pdfFilename, genToken) {
       const container = document.createElement('div');
       container.className = 'pdf-viewer-wrap';
       container.innerHTML = `
@@ -3530,13 +3714,24 @@
       try {
         const formData = new FormData();
         formData.append('file', blob, pdfFilename);
-        const resp = await fetch('/preview-pdf-pages', { method: 'POST', body: formData });
+        const resp = await fetchWithWakeupRetry(
+          '/preview-pdf-pages',
+          { method: 'POST', body: formData },
+          (msg) => {
+            if (genToken !== previewGeneration) return;
+            const span = container.querySelector('.pdf-viewer-loading span');
+            if (span) span.textContent = msg;
+          }
+        );
+        if (genToken !== previewGeneration) return;
         if (!resp.ok) {
-          throw new Error('Could not render PDF preview pages');
+          throw new Error(await readErrorMessage(resp));
         }
-        const data = await resp.json();
-        const total = data.total_pages || (data.pages ? data.pages.length : 0);
-        const pages = data.pages || [];
+        const data = await readJsonSafely(resp);
+        if (genToken !== previewGeneration) return;
+
+        const pages = Array.isArray(data.pages) ? data.pages : [];
+        const total = data.total_pages || pages.length;
 
         if (pages.length === 0) {
           throw new Error('No preview pages available');
@@ -3569,6 +3764,7 @@
         pagesHtml += `</div>`;
         container.innerHTML = pagesHtml;
       } catch (err) {
+        if (genToken !== previewGeneration) return;
         console.warn('PDF preview error:', err);
         container.innerHTML = `
           <div style="padding: 24px 16px; text-align: center;">
@@ -3583,62 +3779,88 @@
     }
 
     // Inspect Zip files using POST /inspect-zip
-    async function renderZipInspector(blob, zipFilename) {
+    async function renderZipInspector(blob, zipFilename, genToken) {
       const container = document.createElement('div');
       container.className = 'zip-gallery';
-      container.innerHTML = `<div class="zip-summary-bar"><span><svg class="ui-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg> Inspecting archive: ${zipFilename}...</span></div>`;
+      const safeZipName = escapeHtml(zipFilename);
+      container.innerHTML = `<div class="zip-summary-bar"><span><svg class="ui-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg> Inspecting archive: ${safeZipName}...</span></div>`;
       previewViewport.appendChild(container);
 
       try {
         const zipForm = new FormData();
         zipForm.append('file', blob, zipFilename);
-        const resp = await fetch('/inspect-zip', { method: 'POST', body: zipForm });
-        if (!resp.ok) throw new Error('Could not inspect ZIP');
-        const data = await resp.json();
+        const resp = await fetchWithWakeupRetry(
+          '/inspect-zip',
+          { method: 'POST', body: zipForm },
+          (msg) => {
+            if (genToken !== previewGeneration) return;
+            const span = container.querySelector('.zip-summary-bar span');
+            if (span) span.textContent = msg;
+          }
+        );
+        if (genToken !== previewGeneration) return;
+        if (!resp.ok) {
+          throw new Error(await readErrorMessage(resp));
+        }
+        const data = await readJsonSafely(resp);
+        if (genToken !== previewGeneration) return;
 
+        const entries = Array.isArray(data.entries) ? data.entries : [];
+        const totalFiles = data.total_files ?? entries.length;
         container.innerHTML = `
           <div class="zip-summary-bar">
-            <span><svg class="ui-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg> Archive contents (${data.total_files} file${data.total_files > 1 ? 's' : ''})</span>
+            <span><svg class="ui-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg> Archive contents (${totalFiles} file${totalFiles !== 1 ? 's' : ''})</span>
             <span>Click any image to enlarge</span>
           </div>
           <div class="zip-grid" id="zipGrid"></div>
         `;
 
         const grid = container.querySelector('#zipGrid');
-        data.entries.forEach(entry => {
+        entries.forEach(entry => {
           const card = document.createElement('div');
           card.className = 'zip-item-card';
+          const safeEntryName = escapeHtml(entry.name || 'file');
+          const safeExt = escapeHtml((entry.ext || 'file').toUpperCase());
 
           if (entry.type === 'image' && entry.preview) {
             card.innerHTML = `
-              <img src="${entry.preview}" class="zip-item-thumb" alt="${entry.name}" loading="lazy"/>
-              <div class="zip-item-name" title="${entry.name}">${entry.name}</div>
-              <div class="zip-item-meta">${formatBytes(entry.size)} • ${entry.ext.toUpperCase()}</div>
+              <img src="${entry.preview}" class="zip-item-thumb" alt="${safeEntryName}" loading="lazy"/>
+              <div class="zip-item-name" title="${safeEntryName}">${safeEntryName}</div>
+              <div class="zip-item-meta">${formatBytes(entry.size)} • ${safeExt}</div>
             `;
-            card.querySelector('img').addEventListener('click', () => {
-              const w = window.open('');
-              w.document.write(`<img src="${entry.preview}" style="max-width:100%;height:auto;display:block;margin:20px auto;background:#222;"/>`);
+            card.querySelector('img')?.addEventListener('click', () => {
+              const w = window.open('', '_blank');
+              if (w && w.document) {
+                w.document.body.style.margin = '0';
+                w.document.body.style.background = '#18181b';
+                const bigImg = w.document.createElement('img');
+                bigImg.src = entry.preview;
+                bigImg.alt = entry.name || 'Preview';
+                bigImg.style.cssText = 'max-width:100%;height:auto;display:block;margin:20px auto;';
+                w.document.body.appendChild(bigImg);
+              }
             });
           } else if (entry.type === 'text' && entry.preview) {
             card.innerHTML = `
               <div class="zip-text-preview">${escapeHtml(entry.preview.slice(0, 300))}</div>
-              <div class="zip-item-name" title="${entry.name}">${entry.name}</div>
-              <div class="zip-item-meta">${formatBytes(entry.size)} • ${entry.ext.toUpperCase()}</div>
+              <div class="zip-item-name" title="${safeEntryName}">${safeEntryName}</div>
+              <div class="zip-item-meta">${formatBytes(entry.size)} • ${safeExt}</div>
             `;
           } else {
             card.innerHTML = `
               <div style="text-align: center; padding: 20px 0; display: flex; justify-content: center;"><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="var(--text-dim)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></div>
-              <div class="zip-item-name" title="${entry.name}">${entry.name}</div>
-              <div class="zip-item-meta">${formatBytes(entry.size)} • ${entry.ext.toUpperCase()}</div>
+              <div class="zip-item-name" title="${safeEntryName}">${safeEntryName}</div>
+              <div class="zip-item-meta">${formatBytes(entry.size)} • ${safeExt}</div>
             `;
           }
           grid.appendChild(card);
         });
 
       } catch (e) {
+        if (genToken !== previewGeneration) return;
         container.innerHTML = `
           <div class="zip-summary-bar">
-            <span><svg class="ui-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg> Batch Archive Ready (${zipFilename})</span>
+            <span><svg class="ui-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="21 8 21 21 3 21 3 8"/><rect x="1" y="3" width="22" height="5"/><line x1="10" y1="12" x2="14" y2="12"/></svg> Batch Archive Ready (${safeZipName})</span>
           </div>
           <div style="padding: 14px; font-size: 0.85rem; color: var(--text-muted);">
             All converted files are neatly bundled and ready to download.
@@ -3648,10 +3870,11 @@
     }
 
     function renderFallbackNotice(fmt, name) {
+      const safeName = escapeHtml(name);
       previewViewport.innerHTML = `
         <div style="padding: 24px 20px; text-align: center;">
           <div style="margin-bottom: 12px; display: flex; justify-content: center;"><svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="var(--primary)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg></div>
-          <strong style="color: var(--text);">${name}</strong>
+          <strong style="color: var(--text);">${safeName}</strong>
           <p style="font-size: 0.8rem; color: var(--text-muted); margin-top: 4px;">
             Ready to download or click "Inspect / Edit Content" above to review inside the browser.
           </p>
@@ -3660,13 +3883,14 @@
     }
 
     function escapeHtml(str) {
-      return (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     }
 
     // Inspect / Edit Result Button Handler
-    inspectResultBtn.addEventListener('click', async () => {
-      if (!currentResultBlob) return;
+    inspectResultBtn?.addEventListener('click', async () => {
+      if (isRequestInFlight || !currentResultBlob) return;
       hideAllStatus();
+      setBusyState(true);
       showLoading(`Loading ${currentResultName} into editor...`);
 
       const formData = new FormData();
@@ -3674,14 +3898,22 @@
       formData.append('target_format', currentResultFmt);
 
       try {
-        const res = await fetch('/preview-editable', { method: 'POST', body: formData });
-        if (!res.ok) throw new Error('Could not load editable preview');
-        const data = await res.json();
+        const res = await fetchWithWakeupRetry(
+          '/preview-editable',
+          { method: 'POST', body: formData },
+          (msg) => showLoading(msg)
+        );
+        if (!res.ok) {
+          throw new Error(await readErrorMessage(res));
+        }
+        const data = await readJsonSafely(res);
         openEditorWorkspace(data);
         hideAllStatus();
       } catch (err) {
         hideAllStatus();
-        showError(err.message || 'Error opening editable preview.');
+        showError((err && err.message) ? err.message : 'Error opening editable preview.');
+      } finally {
+        setBusyState(false);
       }
     });
 
@@ -3713,21 +3945,23 @@
       sessionHistory.forEach(item => {
         const row = document.createElement('div');
         row.className = 'history-item';
+        const safeName = escapeHtml(item.filename);
+        const safeFmt = escapeHtml((item.targetFmt || '').toUpperCase());
         row.innerHTML = `
           <div class="history-item-left">
-            <span class="file-badge ${getBadgeClass(item.targetFmt)}">${item.targetFmt.toUpperCase()}</span>
+            <span class="file-badge ${getBadgeClass(item.targetFmt)}">${safeFmt}</span>
             <div>
-              <div class="history-name" title="${item.filename}">${item.filename}</div>
-              <div class="history-time">${formatBytes(item.sizeBytes)} • ${item.time}</div>
+              <div class="history-name" title="${safeName}">${safeName}</div>
+              <div class="history-time">${formatBytes(item.sizeBytes)} • ${escapeHtml(item.time)}</div>
             </div>
           </div>
           <div class="history-btn-group">
             <button type="button" class="hist-btn preview-hist-btn"><svg class="ui-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg> Preview</button>
-            <a class="hist-btn" href="${item.url}" download="${item.filename}"><svg class="ui-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Download</a>
+            <a class="hist-btn" href="${item.url}" download="${safeName}"><svg class="ui-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg> Download</a>
           </div>
         `;
 
-        row.querySelector('.preview-hist-btn').addEventListener('click', () => {
+        row.querySelector('.preview-hist-btn')?.addEventListener('click', () => {
           displayPreviewCard(item.blob, item.filename, item.targetFmt, item.sizeBytes, item.isZip);
         });
 
@@ -3735,7 +3969,12 @@
       });
     }
 
-    clearHistoryBtn.addEventListener('click', () => {
+    clearHistoryBtn?.addEventListener('click', () => {
+      sessionHistory.forEach(item => {
+        if (item && item.url) {
+          try { URL.revokeObjectURL(item.url); } catch (_) {}
+        }
+      });
       sessionHistory = [];
       renderSessionHistory();
     });
